@@ -12,7 +12,7 @@
 
 本项目在构建时专门针对CTF中单个目标四个小时以上的使用情况进行了优化，其内核为自研而非来自于artex，beta版本的prtseek在2026年7月的黄鹤杯网络安全大赛中获得第一名
 
-![image](./docs/images/qwb-2026-tianji-ranking-cropped.png)
+![2026 黄鹤杯网络安全大赛第一名（11 题 / 5481 分）](./docs/images/hhb-2026-ranking.jpg)
 
 本项目为deepseek v4.1 flash模型做了针对性优化，使用其他模型可能无法发挥最好的效果
 
