@@ -1,5 +1,6 @@
 export function executionLabel(state: string, running = false): string {
   if (running || state === "running") return "执行中";
+  if (state === "chat_only") return "仅文字问答";
   if (state === "blocked") return "等待条件";
   if (state === "budget_exhausted") return "预算用尽";
   if (state === "stalled") return "进展停滞";
@@ -16,6 +17,7 @@ export function elapsedLabel(ms: number): string {
 }
 
 export function endReasonLabel(reason: string): string {
+  if (reason === "research_memory_unavailable") return "研究记录暂不可读";
   if (reason === "budget_exhausted") return "研究预算用尽";
   if (reason === "blocked") return "等待外部条件";
   if (reason === "stalled") return "连续检查没有新增证据";

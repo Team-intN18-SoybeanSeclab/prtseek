@@ -91,6 +91,10 @@ func researchRelevant(task, guidance string) bool {
 // It adds no tool beyond the caller's existing permissions, except the bounded
 // local research record/recall/guide tools. Personal paused mode is applied last.
 func AttachResearchRuntime(ctx context.Context, opts *agentcore.Options, model, root, task string) error {
+	return attachResearchRuntime(ctx, opts, model, root, task, nil)
+}
+
+func attachResearchRuntime(ctx context.Context, opts *agentcore.Options, model, root, task string, memory *ResearchMemory) error {
 	forced, overridden := ctx.Value(researchOptimizationKey{}).(bool)
 	guideEnabled, guideConfigured := ctx.Value(researchGuideKey{}).(bool)
 	if !guideConfigured {
@@ -105,12 +109,16 @@ func AttachResearchRuntime(ctx context.Context, opts *agentcore.Options, model, 
 	if !forced && !IsDeepSeekFlash(model) {
 		return nil
 	}
-	memory, err := NewResearchMemory(researchRoot(ctx, root))
-	if err != nil {
-		// Preserve damaged evidence instead of overwriting it or turning an
-		// optional enhancement into a hard dependency for ordinary conversation.
-		opts.SystemPrompt = append(opts.SystemPrompt, "研究记录暂不可读，本轮不启用研究增强，也不覆盖原文件："+err.Error()+"。仍可使用原有工具完成用户请求；不要声称已恢复或保存研究检查点。")
-		return nil
+	root = researchRoot(ctx, root)
+	if memory == nil || memory.EvidenceRoot() != filepath.Clean(root) {
+		var err error
+		memory, err = NewResearchMemory(root)
+		if err != nil {
+			// Preserve damaged evidence instead of overwriting it or turning an
+			// optional enhancement into a hard dependency for ordinary conversation.
+			opts.SystemPrompt = append(opts.SystemPrompt, "研究记录暂不可读，本轮不启用研究增强，也不覆盖原文件："+err.Error()+"。仍可使用原有工具完成用户请求；不要声称已恢复或保存研究检查点。")
+			return nil
+		}
 	}
 	ro := personalReadOnly(ctx)
 	visible := append(append([]actool.CoreTool{}, opts.Tools...), memory.Tools(ro)...)

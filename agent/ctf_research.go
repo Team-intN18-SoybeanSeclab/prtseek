@@ -82,8 +82,12 @@ type ctfResearchRun struct {
 	completionCheck             func() string
 }
 
+func RequiresResearchMemory(role string) bool {
+	return role == "triage" || role == "command" || role == "solver"
+}
+
 func attachCTFResearch(ctx context.Context, opts *agentcore.Options, role, task string, maxRequests int) (*ctfResearchRun, error) {
-	if role != "triage" && role != "command" && role != "solver" {
+	if !RequiresResearchMemory(role) {
 		return nil, nil
 	}
 	rt, ok := opts.Hooks.(*researchRuntime)
@@ -444,7 +448,9 @@ func captureCTFResearch(ctx context.Context, session *agentcore.Session, run *ct
 		}
 		if observer, ok := ctx.Value(modelObserverKey{}).(*ModelObserver); ok && observer.Terminal != nil {
 			state := run.snapshot()
-			if state.Status != "completed" && terminalReason == harness.ReasonCompleted {
+			if state.Status == "budget_exhausted" && ctx.Err() == context.DeadlineExceeded {
+				terminalReason = "timeout"
+			} else if state.Status != "completed" && terminalReason == harness.ReasonCompleted {
 				terminalReason = harness.TerminalReason(state.Status)
 			}
 			observer.Terminal(terminalReason)

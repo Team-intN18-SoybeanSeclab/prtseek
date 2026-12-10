@@ -38,6 +38,23 @@ type ChatAgent struct {
 	maxTokensFn     func() int   // resolver: per-reply output cap (nil/0 = send no cap)
 	extraToolsFn    func(context.Context, string) []actool.CoreTool
 	completionCheck func() string
+	chatMemory      *ResearchMemory // opened for this human turn only
+}
+
+// PrepareChatMemory checks a human conversation before starting a new execution
+// (which clears the previous outcome). Never attach it to the shared agent.
+func (c *ChatAgent) PrepareChatMemory(sessionID string) (*ChatAgent, error) {
+	dir := filepath.Join(c.workDir, "sessions", sessionID)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	memory, err := NewResearchMemory(dir)
+	if err != nil {
+		return nil, err
+	}
+	copy := *c
+	copy.chatMemory = memory
+	return &copy, nil
 }
 
 func (c *ChatAgent) WithCompletionCheck(check func() string) *ChatAgent {
@@ -243,7 +260,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ctx = WithResearchOptimization(ctx, true)
 		ctx = withoutResearchGuide(ctx)
 	}
-	if err := AttachResearchRuntime(ctx, &opts, c.model, sessionWorkDir, message); err != nil {
+	if err := attachResearchRuntime(ctx, &opts, c.model, sessionWorkDir, message, c.chatMemory); err != nil {
 		return "", err
 	}
 	research, err := attachCTFResearch(ctx, &opts, agentKey, message, maxTurns)

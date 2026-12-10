@@ -618,7 +618,7 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 	if len(userMessage) == 1 {
 		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
 	}
-	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	go s.runConversationTurn(ctx, cancel, c, msg, busyKey, userMessage...)
 }
 
 // runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
@@ -642,7 +642,7 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 	return ctx, cancel
 }
 
-func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
+func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string, userMessage ...string) {
 	defer func() {
 		cancel(agent.AbortChatTurnFinished)
 		s.chatMu.Lock()
@@ -746,6 +746,14 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}
 	// On a manual stop ctx is cancelled; Chat already emits a clean "已手动停止"
 	// step, so skip the raw-error entry — only surface genuine failures.
+	if len(userMessage) == 1 && agent.RequiresResearchMemory(c.AgentKey) {
+		prepared, err := ca.PrepareChatMemory(sessionID)
+		if err != nil {
+			s.replyWithUnreadableMemory(ctx, ca, c, userMessage[0], maxDuration, err, emit)
+			return
+		}
+		ca = prepared
+	}
 	ca = ca.WithExtraTools(s.conversationTools(c))
 	if isDefaultCTFAgent(c.AgentKey) {
 		var workflow *ctfWorkflowRun

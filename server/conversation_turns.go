@@ -13,7 +13,13 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.Conversation, session, message string, turns int, duration time.Duration, search bool, emit func(db.Activity)) (text string, runErr error) {
+func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.Conversation, session, message string, turns int, duration time.Duration, search bool, emit func(db.Activity)) (string, error) {
+	return s.meterConversationTurn(ctx, c, emit, func(ctx context.Context) (string, error) {
+		return ca.Chat(ctx, c.AgentKey, session, message, turns, duration, search, emit)
+	})
+}
+
+func (s *Server) meterConversationTurn(ctx context.Context, c *db.Conversation, emit func(db.Activity), run func(context.Context) (string, error)) (text string, runErr error) {
 	root := c.ID
 	if w, ok := ctx.Value(ctfWorkflowKey{}).(*ctfWorkflowRun); ok {
 		root = w.rootID
@@ -51,10 +57,13 @@ func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.
 		if runErr != nil || reason != "completed" {
 			state = "failed"
 		}
+		if runErr == nil && reason == "research_memory_unavailable" {
+			state = "chat_only"
+		}
 		var incomplete *agent.ResearchIncompleteError
 		if errors.As(runErr, &incomplete) {
 			state = incomplete.Status
-			if reason != "incomplete_stream" {
+			if reason != "incomplete_stream" && reason != "timeout" {
 				reason = incomplete.Status
 			}
 		}
@@ -79,5 +88,5 @@ func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.
 			emit(activity)
 		}
 	}()
-	return ca.Chat(ctx, c.AgentKey, session, message, turns, duration, search, emit)
+	return run(ctx)
 }
