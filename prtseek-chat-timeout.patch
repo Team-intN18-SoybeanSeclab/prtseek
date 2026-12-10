@@ -1,0 +1,579 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index e6dafa6..eef831b 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,12 @@
+ 
+ 按日期倒序记录用户能感知的优化、修复和使用变化。历史条目依据仓库提交整理；日期表示更新记录，不代表已发布独立安装包。
+ 
++## 2026-12-10 — 待发布
++
++- 修复研究记录暂不可读时，同一会话连续发送消息都只收到启动错误的问题。用户可基于最近聊天记录继续文字问答，已保存的研究文件和上一轮目标状态保留。会话概览显示「仅文字问答」。
++- 侦查运行达到角色设置的时间上限时显示「已超时」，并把该轮归档放入「会话文件」，包括时间上限短于四小时的情况。
++- 发布前的会话测试使用临时数据库和本地模型接口替身，覆盖首轮超时后连续追问，以及文字问答手动停止或模型报错后再次发送的情况。
++
+ ## 2026-11-28 — 2.1.0
+ 
+ ### 比赛题库与取题书签
+diff --git a/README.md b/README.md
+index e2ba146..ee9320a 100644
+--- a/README.md
++++ b/README.md
+@@ -83,6 +83,8 @@ Agent 管理仅展示四个默认 CTF Agent；每个角色可调整提示词、
+ 
+ ## 更新日志
+ 
++**待发布**　研究记录暂不可读时，仍可在原会话追问。界面标明「仅文字问答」，会话文件可照常查看。
++
+ **2.1.0（2026-11-28）** 新增比赛题库，并修复删除会话后工作区残留的问题。[查看发行说明](https://github.com/Team-intN18-SoybeanSeclab/prtseek/releases/tag/prtseek-v2.1.0)
+ 
+ - **一键拉题**。点聊天页顶部或左侧导航的「一键拉题」，将「prtseek 取题」拖到书签栏。在同一浏览器登录赛事官网，打开 CTFd 题单或选中当前题面正文，点书签导入。回到聊天框点「题库」可选用已导入的题面和附件。单题最多 32 个附件、合计 64 MiB；第三方附件站需允许浏览器跨域读取。
+diff --git a/agent/chat.go b/agent/chat.go
+index e4872a8..95877fe 100644
+--- a/agent/chat.go
++++ b/agent/chat.go
+@@ -38,6 +38,23 @@ type ChatAgent struct {
+ 	maxTokensFn     func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+ 	extraToolsFn    func(context.Context, string) []actool.CoreTool
+ 	completionCheck func() string
++	chatMemory      *ResearchMemory // opened for this human turn only
++}
++
++// PrepareChatMemory checks a human conversation before starting a new execution
++// (which clears the previous outcome). Never attach it to the shared agent.
++func (c *ChatAgent) PrepareChatMemory(sessionID string) (*ChatAgent, error) {
++	dir := filepath.Join(c.workDir, "sessions", sessionID)
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		return nil, err
++	}
++	memory, err := NewResearchMemory(dir)
++	if err != nil {
++		return nil, err
++	}
++	copy := *c
++	copy.chatMemory = memory
++	return &copy, nil
+ }
+ 
+ func (c *ChatAgent) WithCompletionCheck(check func() string) *ChatAgent {
+@@ -243,7 +260,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
+ 		ctx = WithResearchOptimization(ctx, true)
+ 		ctx = withoutResearchGuide(ctx)
+ 	}
+-	if err := AttachResearchRuntime(ctx, &opts, c.model, sessionWorkDir, message); err != nil {
++	if err := attachResearchRuntime(ctx, &opts, c.model, sessionWorkDir, message, c.chatMemory); err != nil {
+ 		return "", err
+ 	}
+ 	research, err := attachCTFResearch(ctx, &opts, agentKey, message, maxTurns)
+diff --git a/agent/chat_text.go b/agent/chat_text.go
+new file mode 100644
+index 0000000..b1f190e
+--- /dev/null
++++ b/agent/chat_text.go
+@@ -0,0 +1,38 @@
++package agent
++
++import (
++	"context"
++	"errors"
++
++	"github.com/Autumn-27/artex/sidequestion"
++	"github.com/Autumn-27/norma/llm"
++)
++
++// AnswerChatText answers one user message directly through the conversation's
++// configured provider. It has no agent loop, transcript store or tool executor.
++func (c *ChatAgent) AnswerChatText(ctx context.Context, history, question string) (string, error) {
++	const prompt = "当前研究记录无法读取，任务已暂停。请用普通对话回答用户。你能看到本会话最近的文字摘录，可以解释已记录的状态。用户要求继续执行时，说明本轮只能文字问答。不要声称已执行操作、读取附件或恢复了任务。"
++	if history != "" {
++		question = "最近对话摘录：\n" + history + "\n\n当前消息：\n" + question
++	}
++	service := sidequestion.SideQuestionService{Provider: meterProvider(ctx, c.prov)}
++	answer, err := service.Answer(ctx, llm.CompletionRequest{
++		System:    []string{prompt + responseLanguageBlock(ctx)},
++		Messages:  []llm.Message{llm.UserText(question)},
++		MaxTokens: c.maxTokens(),
++	}, !c.nonStreaming(), nil)
++	if err == nil && answer.ToolUse {
++		err = errors.New("文字问答收到工具请求，本轮未执行操作")
++	}
++	if observer, ok := ctx.Value(modelObserverKey{}).(*ModelObserver); ok && observer.Terminal != nil {
++		if err != nil {
++			observer.Terminal("model_error")
++		} else {
++			observer.Terminal("research_memory_unavailable")
++		}
++	}
++	if err != nil {
++		return "", err
++	}
++	return answer.Text, nil
++}
+diff --git a/agent/ctf_research.go b/agent/ctf_research.go
+index 82ee537..840fa91 100644
+--- a/agent/ctf_research.go
++++ b/agent/ctf_research.go
+@@ -82,8 +82,12 @@ type ctfResearchRun struct {
+ 	completionCheck             func() string
+ }
+ 
++func RequiresResearchMemory(role string) bool {
++	return role == "triage" || role == "command" || role == "solver"
++}
++
+ func attachCTFResearch(ctx context.Context, opts *agentcore.Options, role, task string, maxRequests int) (*ctfResearchRun, error) {
+-	if role != "triage" && role != "command" && role != "solver" {
++	if !RequiresResearchMemory(role) {
+ 		return nil, nil
+ 	}
+ 	rt, ok := opts.Hooks.(*researchRuntime)
+@@ -444,7 +448,9 @@ func captureCTFResearch(ctx context.Context, session *agentcore.Session, run *ct
+ 		}
+ 		if observer, ok := ctx.Value(modelObserverKey{}).(*ModelObserver); ok && observer.Terminal != nil {
+ 			state := run.snapshot()
+-			if state.Status != "completed" && terminalReason == harness.ReasonCompleted {
++			if state.Status == "budget_exhausted" && ctx.Err() == context.DeadlineExceeded {
++				terminalReason = "timeout"
++			} else if state.Status != "completed" && terminalReason == harness.ReasonCompleted {
+ 				terminalReason = harness.TerminalReason(state.Status)
+ 			}
+ 			observer.Terminal(terminalReason)
+diff --git a/agent/research_runtime.go b/agent/research_runtime.go
+index bfe907e..3de0060 100644
+--- a/agent/research_runtime.go
++++ b/agent/research_runtime.go
+@@ -91,6 +91,10 @@ func researchRelevant(task, guidance string) bool {
+ // It adds no tool beyond the caller's existing permissions, except the bounded
+ // local research record/recall/guide tools. Personal paused mode is applied last.
+ func AttachResearchRuntime(ctx context.Context, opts *agentcore.Options, model, root, task string) error {
++	return attachResearchRuntime(ctx, opts, model, root, task, nil)
++}
++
++func attachResearchRuntime(ctx context.Context, opts *agentcore.Options, model, root, task string, memory *ResearchMemory) error {
+ 	forced, overridden := ctx.Value(researchOptimizationKey{}).(bool)
+ 	guideEnabled, guideConfigured := ctx.Value(researchGuideKey{}).(bool)
+ 	if !guideConfigured {
+@@ -105,12 +109,16 @@ func AttachResearchRuntime(ctx context.Context, opts *agentcore.Options, model,
+ 	if !forced && !IsDeepSeekFlash(model) {
+ 		return nil
+ 	}
+-	memory, err := NewResearchMemory(researchRoot(ctx, root))
+-	if err != nil {
+-		// Preserve damaged evidence instead of overwriting it or turning an
+-		// optional enhancement into a hard dependency for ordinary conversation.
+-		opts.SystemPrompt = append(opts.SystemPrompt, "研究记录暂不可读，本轮不启用研究增强，也不覆盖原文件："+err.Error()+"。仍可使用原有工具完成用户请求；不要声称已恢复或保存研究检查点。")
+-		return nil
++	root = researchRoot(ctx, root)
++	if memory == nil || memory.EvidenceRoot() != filepath.Clean(root) {
++		var err error
++		memory, err = NewResearchMemory(root)
++		if err != nil {
++			// Preserve damaged evidence instead of overwriting it or turning an
++			// optional enhancement into a hard dependency for ordinary conversation.
++			opts.SystemPrompt = append(opts.SystemPrompt, "研究记录暂不可读，本轮不启用研究增强，也不覆盖原文件："+err.Error()+"。仍可使用原有工具完成用户请求；不要声称已恢复或保存研究检查点。")
++			return nil
++		}
+ 	}
+ 	ro := personalReadOnly(ctx)
+ 	visible := append(append([]actool.CoreTool{}, opts.Tools...), memory.Tools(ro)...)
+diff --git a/server/conversation_text.go b/server/conversation_text.go
+new file mode 100644
+index 0000000..b8491dd
+--- /dev/null
++++ b/server/conversation_text.go
+@@ -0,0 +1,70 @@
++package server
++
++import (
++	"context"
++	"fmt"
++	"log"
++	"strings"
++	"time"
++
++	"github.com/Autumn-27/artex/agent"
++	"github.com/Autumn-27/artex/db"
++)
++
++func (s *Server) replyWithUnreadableMemory(ctx context.Context, ca *agent.ChatAgent, c *db.Conversation, question string, duration time.Duration, cause error, emit func(db.Activity)) {
++	log.Printf("[conv %d] research memory unavailable: %v", c.ID, cause)
++	if duration > 0 {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, duration)
++		defer cancel()
++	}
++	_, err := s.meterConversationTurn(ctx, c, emit, func(ctx context.Context) (string, error) {
++		emit(db.Activity{Worker: c.AgentKey, Kind: "text", Summary: "研究记录暂不可读，本轮仅文字问答。已有文件可在「会话文件」查看。"})
++		history, err := s.recentChatText(ctx, c.ID)
++		if err != nil {
++			return "", err
++		}
++		if question == "" {
++			question = "（本条消息仅含附件，用户未附文字。）"
++		}
++		reply, err := ca.AnswerChatText(ctx, history, question)
++		if err != nil {
++			return "", err
++		}
++		emit(db.Activity{Worker: c.AgentKey, Kind: "result", Summary: firstLine(reply, 400), Detail: reply})
++		return reply, nil
++	})
++	if err != nil && ctx.Err() != context.Canceled {
++		emit(db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true, Summary: "文字问答未完成", Detail: err.Error()})
++	}
++	_ = s.m.pg.TouchConversation(c.ID)
++}
++
++// Use only text visible in this conversation, independent of its workspace.
++// The current human message is passed in full separately. Exclude notices
++// emitted after it and omit raw tool output and attachment manifests.
++func (s *Server) recentChatText(ctx context.Context, id int64) (string, error) {
++	rows, err := s.m.pg.QueryContext(ctx, `SELECT kind, body FROM (
++		SELECT id, kind, substr(COALESCE(CASE WHEN kind='result' THEN COALESCE(NULLIF(detail,''),summary) ELSE summary END,''),1,1000) AS body
++		FROM conversation_activities WHERE conversation_id=$1 AND kind IN ('user','text','result')
++		AND id < (SELECT MAX(id) FROM conversation_activities WHERE conversation_id=$1 AND kind='user')
++		ORDER BY id DESC LIMIT 12
++	) ORDER BY id`, id)
++	if err != nil {
++		return "", err
++	}
++	defer rows.Close()
++	var history strings.Builder
++	for rows.Next() {
++		var kind, body string
++		if err := rows.Scan(&kind, &body); err != nil {
++			return "", err
++		}
++		label := "助手"
++		if kind == "user" {
++			label = "用户"
++		}
++		fmt.Fprintf(&history, "%s：%s\n", label, body)
++	}
++	return history.String(), rows.Err()
++}
+diff --git a/server/conversation_text_test.go b/server/conversation_text_test.go
+new file mode 100644
+index 0000000..7a2faf8
+--- /dev/null
++++ b/server/conversation_text_test.go
+@@ -0,0 +1,185 @@
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestCTFTriageTimeoutAndTextFollowups(t *testing.T) {
++	t.Setenv("prtseek_DB_PATH", filepath.Join(t.TempDir(), "test.db"))
++	s, c := ctfRegressionServer(t)
++	c.AgentKey = "triage"
++	if _, err := s.m.pg.Exec("UPDATE conversations SET agent_key='triage' WHERE id=$1", c.ID); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.m.pg.SetAgentRunSeconds(c.AgentKey, 1); err != nil {
++		t.Fatal(err)
++	}
++	const reply = "可以继续文字交流，上一轮已停止。"
++	var researchCalls, textCalls atomic.Int32
++	useCTFFixtureModel(t, s, c, func(w http.ResponseWriter, r *http.Request) {
++		var req struct {
++			Tools    []json.RawMessage
++			Messages []struct{ Role, Content string }
++		}
++		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++			t.Error(err)
++			return
++		}
++		if len(req.Tools) > 0 {
++			researchCalls.Add(1)
++			select {
++			case <-r.Context().Done():
++			case <-time.After(1500 * time.Millisecond):
++			}
++			return
++		}
++		n := textCalls.Add(1)
++		if len(req.Messages) == 0 {
++			t.Error("missing user message")
++			return
++		}
++		last := req.Messages[len(req.Messages)-1]
++		if last.Role != "user" || !strings.Contains(last.Content, "context deadline exceeded") {
++			t.Errorf("missing visible deadline in reply %d", n)
++		}
++		if n == 1 && !strings.HasSuffix(last.Content, "继续") || n == 2 && (!strings.HasSuffix(last.Content, "？") || !strings.Contains(last.Content, reply)) {
++			t.Errorf("lost question or prior answer on reply %d", n)
++		}
++		fixtureReply(w, reply)
++	})
++	send := func(message string) ctfOverview {
++		t.Helper()
++		body, err := json.Marshal(map[string]string{"message": message})
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp := retestRequest(s.pgSendConversationMessage, http.MethodPost, c.ID, string(body))
++		if resp.Code != http.StatusAccepted {
++			t.Fatalf("%d %s", resp.Code, resp.Body)
++		}
++		waitRetestIdle(t, s)
++		resp = retestRequest(s.conversationOverview, http.MethodGet, c.ID, "")
++		var view ctfOverview
++		if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &view) != nil {
++			t.Fatal(resp.Body)
++		}
++		return view
++	}
++	for _, msg := range []string{"等待测试时钟", "控制组"} {
++		if v := send(msg); v.State != "timed_out" || v.EndReason != "timeout" {
++			t.Fatalf("deadline: %+v", v)
++		}
++	}
++	if researchCalls.Load() != 2 || textCalls.Load() != 0 {
++		t.Fatal("healthy conversation did not use both fresh time budgets")
++	}
++
++	dir := s.conversationWorkDir(c.ID)
++	statePath := filepath.Join(dir, ".research", "state.json")
++	const damaged = "{"
++	if err := os.WriteFile(statePath, []byte(damaged), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("earlier notes"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := s.m.pg.Exec(`INSERT INTO conversation_outcomes(conversation_id, report_json) VALUES($1,'{"state":"partial"}')`, c.ID); err != nil {
++		t.Fatal(err)
++	}
++	for _, message := range []string{"继续", "？"} {
++		v := send(message)
++		if v.State != "chat_only" || v.EndReason != "research_memory_unavailable" || v.ModelCalls != 1 || v.ModelCallLimit != 1 || v.Outcome.State != "partial" {
++			t.Fatalf("%s: %+v", message, v)
++		}
++		if v.Latest == nil || v.Latest.Kind != "result" || v.Latest.IsError || v.Latest.Summary != reply {
++			t.Fatalf("missing visible answer: %+v", v.Latest)
++		}
++	}
++	if researchCalls.Load() != 2 || textCalls.Load() != 2 {
++		t.Fatalf("research=%d text=%d", researchCalls.Load(), textCalls.Load())
++	}
++	if data, err := os.ReadFile(statePath); err != nil || string(data) != damaged {
++		t.Fatal("original research state changed", err)
++	}
++	files := retestRequest(s.conversationFiles, http.MethodGet, c.ID, "")
++	if files.Code != http.StatusOK || !strings.Contains(files.Body.String(), "notes.txt") || !strings.Contains(files.Body.String(), "turn-archive-") {
++		t.Fatal(files.Body)
++	}
++}
++
++func TestCTFTextFollowupAfterStopAndModelFailure(t *testing.T) {
++	t.Setenv("prtseek_DB_PATH", filepath.Join(t.TempDir(), "test.db"))
++	s, c := ctfRegressionServer(t)
++	dir := s.conversationWorkDir(c.ID)
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, ".research"), []byte("not a directory"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	started := make(chan struct{})
++	var calls atomic.Int32
++	useCTFFixtureModel(t, s, c, func(w http.ResponseWriter, r *http.Request) {
++		var req struct {
++			Tools  []json.RawMessage
++			Stream bool
++		}
++		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Tools) != 0 || !req.Stream {
++			t.Errorf("expected streaming text request: %v", err)
++			return
++		}
++		w.Header().Set("Content-Type", "text/event-stream")
++		switch calls.Add(1) {
++		case 1:
++			close(started)
++			select {
++			case <-r.Context().Done():
++			case <-time.After(3 * time.Second):
++			}
++			return
++		case 2:
++			w.Header().Set("Content-Type", "application/json")
++			w.WriteHeader(http.StatusBadRequest)
++			fmt.Fprint(w, `{"error":{"message":"fixture rejected this request","type":"invalid_request_error"}}`)
++		default:
++			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"文本回复\"},\"finish_reason\":null}]}\n\n")
++			fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
++		}
++	})
++	if _, err := s.m.pg.Exec("UPDATE llm_profiles SET streaming=true WHERE id=$1", *c.LLMProfileID); err != nil {
++		t.Fatal(err)
++	}
++	for i, want := range []string{"cancelled", "failed", "chat_only"} {
++		resp := retestRequest(s.pgSendConversationMessage, http.MethodPost, c.ID, `{"message":"会话状态？"}`)
++		if resp.Code != http.StatusAccepted {
++			t.Fatal(resp.Body)
++		}
++		if i == 0 {
++			select {
++			case <-started:
++			case <-time.After(5 * time.Second):
++				t.Fatal("request did not start")
++			}
++			resp = retestRequest(s.pgStopConversation, http.MethodPost, c.ID, "")
++			if resp.Code != http.StatusOK {
++				t.Fatal(resp.Body)
++			}
++		}
++		waitRetestIdle(t, s)
++		var state string
++		if err := s.m.pg.QueryRow("SELECT state FROM conversation_turns WHERE conversation_id=$1 ORDER BY id DESC LIMIT 1", c.ID).Scan(&state); err != nil || state != want {
++			t.Fatalf("turn %d: state=%s want=%s err=%v", i, state, want, err)
++		}
++	}
++	if calls.Load() != 3 {
++		t.Fatalf("unexpected requests: %d", calls.Load())
++	}
++}
+diff --git a/server/conversation_turns.go b/server/conversation_turns.go
+index b3fb837..4112f70 100644
+--- a/server/conversation_turns.go
++++ b/server/conversation_turns.go
+@@ -13,7 +13,13 @@ import (
+ 	"github.com/Autumn-27/norma/llm"
+ )
+ 
+-func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.Conversation, session, message string, turns int, duration time.Duration, search bool, emit func(db.Activity)) (text string, runErr error) {
++func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.Conversation, session, message string, turns int, duration time.Duration, search bool, emit func(db.Activity)) (string, error) {
++	return s.meterConversationTurn(ctx, c, emit, func(ctx context.Context) (string, error) {
++		return ca.Chat(ctx, c.AgentKey, session, message, turns, duration, search, emit)
++	})
++}
++
++func (s *Server) meterConversationTurn(ctx context.Context, c *db.Conversation, emit func(db.Activity), run func(context.Context) (string, error)) (text string, runErr error) {
+ 	root := c.ID
+ 	if w, ok := ctx.Value(ctfWorkflowKey{}).(*ctfWorkflowRun); ok {
+ 		root = w.rootID
+@@ -51,10 +57,13 @@ func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.
+ 		if runErr != nil || reason != "completed" {
+ 			state = "failed"
+ 		}
++		if runErr == nil && reason == "research_memory_unavailable" {
++			state = "chat_only"
++		}
+ 		var incomplete *agent.ResearchIncompleteError
+ 		if errors.As(runErr, &incomplete) {
+ 			state = incomplete.Status
+-			if reason != "incomplete_stream" {
++			if reason != "incomplete_stream" && reason != "timeout" {
+ 				reason = incomplete.Status
+ 			}
+ 		}
+@@ -79,5 +88,5 @@ func (s *Server) runMeteredChat(ctx context.Context, ca *agent.ChatAgent, c *db.
+ 			emit(activity)
+ 		}
+ 	}()
+-	return ca.Chat(ctx, c.AgentKey, session, message, turns, duration, search, emit)
++	return run(ctx)
+ }
+diff --git a/server/conversations.go b/server/conversations.go
+index b0a3cb9..a27c8c1 100644
+--- a/server/conversations.go
++++ b/server/conversations.go
+@@ -618,7 +618,7 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
+ 	if len(userMessage) == 1 {
+ 		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
+ 	}
+-	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
++	go s.runConversationTurn(ctx, cancel, c, msg, busyKey, userMessage...)
+ }
+ 
+ // runConversationSync runs ONE agent turn on a conversation and BLOCKS until the
+@@ -642,7 +642,7 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
+ 	return ctx, cancel
+ }
+ 
+-func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
++func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string, userMessage ...string) {
+ 	defer func() {
+ 		cancel(agent.AbortChatTurnFinished)
+ 		s.chatMu.Lock()
+@@ -746,6 +746,14 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
+ 	}
+ 	// On a manual stop ctx is cancelled; Chat already emits a clean "已手动停止"
+ 	// step, so skip the raw-error entry — only surface genuine failures.
++	if len(userMessage) == 1 && agent.RequiresResearchMemory(c.AgentKey) {
++		prepared, err := ca.PrepareChatMemory(sessionID)
++		if err != nil {
++			s.replyWithUnreadableMemory(ctx, ca, c, userMessage[0], maxDuration, err, emit)
++			return
++		}
++		ca = prepared
++	}
+ 	ca = ca.WithExtraTools(s.conversationTools(c))
+ 	if isDefaultCTFAgent(c.AgentKey) {
+ 		var workflow *ctfWorkflowRun
+diff --git a/server/ctf_overview.go b/server/ctf_overview.go
+index 5dae3fb..e606eb4 100644
+--- a/server/ctf_overview.go
++++ b/server/ctf_overview.go
+@@ -40,7 +40,12 @@ func (s *Server) conversationOverview(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	view := ctfOverview{State: "idle", ModelCallLimit: ctfModelCallLimit(), Outcome: s.readCTFOutcome(c.ID)}
+ 	_ = s.m.pg.QueryRow(`SELECT state,started_ms,finished_ms,model_calls FROM conversation_executions WHERE conversation_id=$1`, c.ID).Scan(&view.State, &view.StartedMS, &view.FinishedMS, &view.ModelCalls)
+-	_ = s.m.pg.QueryRow(`SELECT id,reason,state,started_ms,finished_ms FROM conversation_turns WHERE conversation_id=$1 ORDER BY id DESC LIMIT 1`, c.ID).Scan(&view.TurnID, &view.EndReason, &view.State, &view.StartedMS, &view.FinishedMS)
++	var turnCalls int64
++	_ = s.m.pg.QueryRow(`SELECT id,reason,state,started_ms,finished_ms,model_calls FROM conversation_turns WHERE conversation_id=$1 ORDER BY id DESC LIMIT 1`, c.ID).Scan(&view.TurnID, &view.EndReason, &view.State, &view.StartedMS, &view.FinishedMS, &turnCalls)
++	if view.State == "chat_only" {
++		view.ModelCalls = turnCalls
++		view.ModelCallLimit = 1
++	}
+ 	if view.StartedMS > 0 {
+ 		end := view.FinishedMS
+ 		if end == 0 {
+diff --git a/web/src/lib/ctf-status.test.mjs b/web/src/lib/ctf-status.test.mjs
+index dc41c6b..a08b925 100644
+--- a/web/src/lib/ctf-status.test.mjs
++++ b/web/src/lib/ctf-status.test.mjs
+@@ -1,6 +1,6 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+-import { executionLabel, outcomeLabel } from "./ctf-status.ts";
++import { endReasonLabel, executionLabel, outcomeLabel } from "./ctf-status.ts";
+ 
+ test("execution completion is separate from verified completion", () => {
+   assert.equal(executionLabel("completed"), "运行结束");
+@@ -8,4 +8,6 @@ test("execution completion is separate from verified completion", () => {
+   assert.equal(outcomeLabel("blocked"), "目标受阻");
+   assert.equal(executionLabel("interrupted"), "已中断");
+   assert.equal(executionLabel("timed_out"), "已超时");
++  assert.equal(executionLabel("chat_only"), "仅文字问答");
++  assert.equal(endReasonLabel("research_memory_unavailable"), "研究记录暂不可读");
+ });
+diff --git a/web/src/lib/ctf-status.ts b/web/src/lib/ctf-status.ts
+index cc0d3cd..42664fe 100644
+--- a/web/src/lib/ctf-status.ts
++++ b/web/src/lib/ctf-status.ts
+@@ -1,5 +1,6 @@
+ export function executionLabel(state: string, running = false): string {
+   if (running || state === "running") return "执行中";
++  if (state === "chat_only") return "仅文字问答";
+   if (state === "blocked") return "等待条件";
+   if (state === "budget_exhausted") return "预算用尽";
+   if (state === "stalled") return "进展停滞";
+@@ -16,6 +17,7 @@ export function elapsedLabel(ms: number): string {
+ }
+ 
+ export function endReasonLabel(reason: string): string {
++  if (reason === "research_memory_unavailable") return "研究记录暂不可读";
+   if (reason === "budget_exhausted") return "研究预算用尽";
+   if (reason === "blocked") return "等待外部条件";
+   if (reason === "stalled") return "连续检查没有新增证据";
