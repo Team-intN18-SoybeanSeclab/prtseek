@@ -10,7 +10,198 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
+
+func TestCTFPlainChatIndependentDeadlineAndIsolation(t *testing.T) {
+	t.Setenv("prtseek_DB_PATH", filepath.Join(t.TempDir(), "test.db"))
+	s, a := ctfRegressionServer(t)
+	if err := s.m.pg.SetAgentRunSeconds(a.AgentKey, 1); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	useCTFFixtureModel(t, s, a, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools    []json.RawMessage
+			Messages []struct{ Role, Content string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Tools) != 0 || len(req.Messages) == 0 {
+			t.Errorf("invalid plain chat request: %v", err)
+			return
+		}
+		calls.Add(1)
+		msg := req.Messages[len(req.Messages)-1].Content
+		switch {
+		case strings.HasSuffix(msg, "slow-A"):
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			case <-time.After(6 * time.Second):
+				t.Error("other conversation blocked")
+				return
+			}
+			fixtureReply(w, "reply-A")
+			return
+		case strings.HasSuffix(msg, "fast-B"):
+			if strings.Contains(msg, "slow-A") || strings.Contains(msg, "private-A") {
+				t.Error("history crossed conversations")
+			}
+		case strings.HasSuffix(msg, "again-A"):
+			if !strings.Contains(msg, "private-A") || !strings.Contains(msg, "reply-A") || strings.Contains(msg, "fast-B") || strings.Contains(msg, "uploads/") {
+				t.Error("lost multiline history or leaked unrelated data")
+			}
+		default:
+			t.Error("unexpected question")
+		}
+		fixtureReply(w, "ok")
+	})
+	b, err := s.m.pg.CreateConversation(a.AgentKey, "separate text chat", a.LLMProfileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Well-formed JSON with a 582-character, 866-byte summary, including replacement characters.
+	summary := strings.Repeat("\uFFFD", 126) + strings.Repeat("字", 16) + strings.Repeat("a", 440)
+	hash := strings.Repeat("a", 64)
+	bad := fmt.Sprintf(`{"version":1,"next_id":8,"entries":[],"observations":[{"id":"t000007","tool":"text","summary":%q,"path":".research/evidence/example.json","sha256":%q,"result_sha256":%q}]}`, summary, hash, hash)
+	for _, id := range []int64{a.ID, b.ID} {
+		dir := filepath.Join(s.conversationWorkDir(id), ".research")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []db.Activity{
+		{Kind: "user", Summary: "first line", Detail: "first line\nprivate-A"},
+		{Kind: "user", Summary: "attachment", Detail: `{"text":"attachment","attachments":[{"path":"uploads/private"}]}`},
+		{Kind: "user", Summary: "incomplete attachment", Detail: `{"attachments":[{"path":"uploads/incomplete`},
+	} {
+		if _, err := s.m.pg.AppendConvActivity(a.ID, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send := func(id int64, question string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"message": question})
+		w := retestRequest(s.pgSendConversationMessage, http.MethodPost, id, string(body))
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("send: %d %s", w.Code, w.Body)
+		}
+	}
+	send(a.ID, "slow-A")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first chat never started")
+	}
+	send(b.ID, "fast-B")
+	// Outlive the role limit, but allow a slow CI host to finish B before releasing A.
+	time.Sleep(1200 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s.chatMu.Lock()
+		busy := s.chatBusy[s.convBusyKey(b.ID)]
+		s.chatMu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var state string
+	if err := s.m.pg.QueryRow(`SELECT state FROM conversation_turns WHERE conversation_id=$1`, b.ID).Scan(&state); err != nil || state != "chat_only" {
+		t.Errorf("second chat did not finish independently: %s %v", state, err)
+	}
+	close(release)
+	waitRetestIdle(t, s)
+	send(a.ID, "again-A")
+	waitRetestIdle(t, s)
+	var n int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM conversation_turns WHERE state='chat_only'`).Scan(&n); err != nil || n != 3 || calls.Load() != 3 {
+		t.Fatalf("completed=%d calls=%d err=%v", n, calls.Load(), err)
+	}
+	for _, id := range []int64{a.ID, b.ID} {
+		got, err := os.ReadFile(filepath.Join(s.conversationWorkDir(id), ".research", "state.json"))
+		if err != nil || string(got) != bad {
+			t.Fatalf("original record changed: %v", err)
+		}
+	}
+}
+
+func TestCTFPlainChatHistoryAndPersistenceFailures(t *testing.T) {
+	t.Setenv("prtseek_DB_PATH", filepath.Join(t.TempDir(), "test.db"))
+	s, c := ctfRegressionServer(t)
+	dir := s.conversationWorkDir(c.ID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".research"), []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	useCTFFixtureModel(t, s, c, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Tools    []json.RawMessage
+			Messages []struct{ Content string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Tools) != 0 || len(req.Messages) == 0 {
+			t.Errorf("invalid plain chat request: %v", err)
+			return
+		}
+		if calls.Add(1) == 1 && req.Messages[len(req.Messages)-1].Content != "current only" {
+			t.Error("history failure must not change the current question")
+		}
+		fixtureReply(w, "plain answer")
+	})
+	pg := s.m.pg
+	exec := func(q string) {
+		t.Helper()
+		if _, err := pg.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Make only the optional history query fail. Restore the column before
+	// the reply is written, keeping all messaging and accounting tables real.
+	ca := s.resolveChatAgent(c)
+	if ca == nil {
+		t.Fatal("missing fixture provider")
+	}
+	exec(`ALTER TABLE conversation_activities RENAME COLUMN detail TO hidden_detail`)
+	var warned bool
+	s.replyWithUnreadableMemory(s.ctx, ca, c, "current only", os.ErrInvalid, func(a db.Activity) {
+		if strings.Contains(a.Summary, "历史摘录暂不可读") {
+			warned = true
+			exec(`ALTER TABLE conversation_activities RENAME COLUMN hidden_detail TO detail`)
+		}
+	})
+	if !warned || calls.Load() != 1 {
+		t.Fatal("history failure prevented the text reply")
+	}
+	exec(`CREATE TRIGGER reject_reply BEFORE INSERT ON conversation_activities WHEN NEW.kind='result'
+		BEGIN SELECT RAISE(FAIL,'fixture write failure'); END`)
+	for _, want := range []string{"failed", "chat_only"} {
+		resp := retestRequest(s.pgSendConversationMessage, http.MethodPost, c.ID, `{"message":"retry"}`)
+		if resp.Code != http.StatusAccepted {
+			t.Fatalf("%d %s", resp.Code, resp.Body)
+		}
+		waitRetestIdle(t, s)
+		var state string
+		if err := pg.QueryRow(`SELECT state FROM conversation_turns WHERE conversation_id=$1 ORDER BY id DESC LIMIT 1`, c.ID).Scan(&state); err != nil || state != want {
+			t.Fatalf("want %s, got %s: %v", want, state, err)
+		}
+		if want == "failed" {
+			exec(`DROP TRIGGER reject_reply`)
+		}
+	}
+	var n int
+	if err := pg.QueryRow(`SELECT count(*) FROM conversation_activities WHERE conversation_id=$1 AND kind='result' AND detail='plain answer'`, c.ID).Scan(&n); err != nil || n != 2 || calls.Load() != 3 {
+		t.Fatalf("saved=%d calls=%d err=%v", n, calls.Load(), err)
+	}
+}
 
 func TestCTFTriageTimeoutAndTextFollowups(t *testing.T) {
 	t.Setenv("prtseek_DB_PATH", filepath.Join(t.TempDir(), "test.db"))

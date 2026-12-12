@@ -749,7 +749,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if len(userMessage) == 1 && agent.RequiresResearchMemory(c.AgentKey) {
 		prepared, err := ca.PrepareChatMemory(sessionID)
 		if err != nil {
-			s.replyWithUnreadableMemory(ctx, ca, c, userMessage[0], maxDuration, err, emit)
+			s.replyWithUnreadableMemory(ctx, ca, c, userMessage[0], err, emit)
 			return
 		}
 		ca = prepared
