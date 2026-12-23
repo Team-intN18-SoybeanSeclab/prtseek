@@ -21,6 +21,7 @@ import (
 func TestDryRunDoesNotNeedCredentialsOrCreateArtifacts(t *testing.T) {
 	t.Setenv("ARTEX_EVAL_API_KEY", "")
 	t.Setenv("ARTEX_EVAL_BASE_URL", "")
+	t.Setenv("ARTEX_EVAL_MODEL", "")
 	outDir := filepath.Join(t.TempDir(), "must-not-exist")
 	var b bytes.Buffer
 	if err := execute([]string{"--dry-run", "--out", outDir}, &b); err != nil {
@@ -32,10 +33,12 @@ func TestDryRunDoesNotNeedCredentialsOrCreateArtifacts(t *testing.T) {
 		Network             bool     `json:"uses_network"`
 		Format              string   `json:"format"`
 		AvailableFormats    []string `json:"available_formats"`
+		TargetModel         string   `json:"target_model"`
+		TargetModelName     string   `json:"target_model_name"`
 		MaxModelCalls       int      `json:"max_model_calls"`
 		PerRunMaxModelCalls int      `json:"per_run_max_model_calls"`
 	}
-	if err := json.Unmarshal(b.Bytes(), &result); err != nil || len(result.Cases) != 6 || result.Runs != 12 || result.Network || result.Format != "openai" || strings.Join(result.AvailableFormats, ",") != "openai,openai-responses" || result.MaxModelCalls != 144 || result.PerRunMaxModelCalls != 12 || strings.Contains(b.String(), "max_model_turns") {
+	if err := json.Unmarshal(b.Bytes(), &result); err != nil || len(result.Cases) != 6 || result.Runs != 12 || result.Network || result.Format != "openai" || result.TargetModel != "deepseek-flash" || result.TargetModelName != "DeepSeek-V4.1-Flash-1214" || strings.Join(result.AvailableFormats, ",") != "openai,openai-responses" || result.MaxModelCalls != 144 || result.PerRunMaxModelCalls != 12 || strings.Contains(b.String(), "max_model_turns") {
 		t.Fatalf("invalid dry run: %s %v", b.String(), err)
 	}
 	b.Reset()
@@ -47,6 +50,14 @@ func TestDryRunDoesNotNeedCredentialsOrCreateArtifacts(t *testing.T) {
 	}
 	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
 		t.Fatal("dry-run created artifacts")
+	}
+	t.Setenv("ARTEX_EVAL_MODEL", "custom-flash-1214-route")
+	b.Reset()
+	if err := execute([]string{"--dry-run", "--variant", "baseline", "--out", outDir}, &b); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b.Bytes(), &result); err != nil || result.TargetModel != "custom-flash-1214-route" {
+		t.Fatalf("dry-run did not reflect EVAL_MODEL override: %s %v", b.String(), err)
 	}
 	for _, args := range [][]string{{"--format", "other", "--dry-run"}, {"--format", "", "--dry-run"}, {"--case", "missing", "--dry-run"}, {"--turns", "0", "--dry-run"}, {"--variant", "other", "--dry-run"}, {"--timeout", "1s", "--dry-run"}, {"--repeats", "21", "--dry-run"}} {
 		if err := execute(args, io.Discard); err == nil {

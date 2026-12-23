@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { Check, ChevronDown, Plus, Search, Settings2, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Plus, Search, Settings2, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { api } from "@/lib/api";
+import { deepSeekFlash1214Preset, isDeepSeekFlashModel } from "@/lib/deepseek-flash";
 import type { LLMProfile } from "@/lib/types";
 
 export function ModelEditor({
@@ -46,6 +47,12 @@ export function ModelEditor({
     max_tokens_field: profile?.max_tokens_field ?? "",
   });
   const id = profile ? Number(profile.id) : undefined;
+  const flashModel = isDeepSeekFlashModel(model);
+
+  function applyFlash1214Preset() {
+    setAdvanced((current) => ({ ...current, ...deepSeekFlash1214Preset }));
+    toast.success("已填入推荐参数，保存后生效");
+  }
 
   async function loadModels() {
     setBusy("models");
@@ -208,6 +215,28 @@ export function ModelEditor({
             ? `已读取全部 ${models.length} 个模型；可搜索、选择或直接填写模型 ID。`
             : "服务不支持模型列表时，可以直接填写模型 ID。"}
         </p>
+        {flashModel && (
+          <div className="flex flex-col items-stretch gap-3 border border-sky-200 bg-sky-50/70 p-3 text-sky-950 text-xs sm:flex-row sm:items-start sm:justify-between dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-100">
+            <div className="flex gap-2">
+              <Sparkles className="mt-0.5 size-4 shrink-0" />
+              <div>
+                <p className="font-medium">已识别 DeepSeek Flash</p>
+                <p className="mt-1 text-sky-800/80 dark:text-sky-200/80">
+                  推荐开启思考和流式响应，将思考强度设为 high，本地上下文窗口设为 128K。保留当前输出上限和字段名。
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              className="h-9 w-full shrink-0 border-sky-300 bg-transparent px-2 text-sky-900 text-xs hover:bg-sky-100 sm:h-8 sm:w-auto dark:border-sky-800 dark:text-sky-100 dark:hover:bg-sky-900/50"
+              onClick={applyFlash1214Preset}
+              disabled={!!busy}
+            >
+              应用推荐参数
+            </Button>
+          </div>
+        )}
       </div>
       <div className="space-y-1.5">
         <Label htmlFor="model-name">配置名称（可选）</Label>

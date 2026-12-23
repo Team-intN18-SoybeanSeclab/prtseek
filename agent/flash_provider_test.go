@@ -28,7 +28,7 @@ func flashTestTools() []llm.ToolSchema {
 }
 
 func TestFlashCapabilitiesAndConfigIsolation(t *testing.T) {
-	for _, name := range []string{"deepseek-flash", " DEEPSEEK-FLASH ", "deepseek/deepseek-flash", "deepseek-v4.1-flash-1017", "deepseek-v4-flash"} {
+	for _, name := range []string{"deepseek-flash", " DEEPSEEK-FLASH ", "deepseek/deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1214", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4-flash"} {
 		if !IsDeepSeekFlash(name) {
 			t.Errorf("missing alias %q", name)
 		}
@@ -50,7 +50,7 @@ func TestFlashCapabilitiesAndConfigIsolation(t *testing.T) {
 		}
 	}
 	cap, ok := FlashModelCapabilities("deepseek-flash")
-	if !ok || cap.MaxOutputTokens != 393216 || !cap.DefaultThinking {
+	if !ok || cap.ContextWindowTokens != 1048576 || cap.WorkingContextTokens != 128000 || cap.MaxOutputTokens != 393216 || !cap.DefaultThinking {
 		t.Fatalf("capability metadata %+v", cap)
 	}
 	cap.ReasoningEfforts[0] = "mutated"

@@ -19,6 +19,7 @@ import (
 // FlashCapabilities distinguishes API limits from our local working-set choice.
 // WorkingContextTokens is an engineering default, not the model's capacity.
 type FlashCapabilities struct {
+	ContextWindowTokens  int      `json:"context_window_tokens"`
 	WorkingContextTokens int      `json:"working_context_tokens"`
 	MaxOutputTokens      int      `json:"max_output_tokens"`
 	DefaultThinking      bool     `json:"default_thinking"`
@@ -32,7 +33,7 @@ func IsDeepSeekFlash(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
 	model = strings.TrimPrefix(model, "deepseek/")
 	switch model {
-	case "deepseek-flash", "deepseek-v4.1-flash-1017", "deepseek-v4-flash":
+	case "deepseek-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214", "deepseek-v4-flash":
 		return true
 	}
 	return false
@@ -43,6 +44,7 @@ func FlashModelCapabilities(model string) (FlashCapabilities, bool) {
 		return FlashCapabilities{}, false
 	}
 	return FlashCapabilities{
+		ContextWindowTokens:  1048576,
 		WorkingContextTokens: 128000,
 		MaxOutputTokens:      393216,
 		DefaultThinking:      true,

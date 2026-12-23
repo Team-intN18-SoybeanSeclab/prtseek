@@ -27,7 +27,18 @@ func hostTools(base []actool.CoreTool, proxy, ca string) []actool.CoreTool {
 			base[i] = &hostShellTool{tool}
 		}
 	}
+	base = appendReadMany(base)
 	return append(base, newObservedWebFetch(proxy, ca))
+}
+
+func appendReadMany(base []actool.CoreTool) []actool.CoreTool {
+	filtered := make([]actool.CoreTool, 0, len(base)+1)
+	for _, tool := range base {
+		if tool.Name() != "read_many" {
+			filtered = append(filtered, tool)
+		}
+	}
+	return append(filtered, readManyTool())
 }
 
 // Keep the Chat HTTP route explicit. Inherited proxies/NO_PROXY must not make

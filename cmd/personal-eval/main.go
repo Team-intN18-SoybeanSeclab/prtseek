@@ -129,16 +129,20 @@ func execute(args []string, out io.Writer) error {
 	if o.Variant == "both" {
 		variants = []string{"baseline", "optimized"}
 	}
+	requestedModel := strings.TrimSpace(config.Env("EVAL_MODEL"))
+	if requestedModel == "" {
+		requestedModel = "deepseek-flash"
+	}
 	if o.DryRun {
 		rows := []map[string]string{}
 		for _, c := range cases {
 			rows = append(rows, map[string]string{"id": c.ID, "title": c.Title, "task": c.Task})
 		}
-		return json.NewEncoder(out).Encode(map[string]any{"suite": "personal-1.2-local-v1", "format": o.Format, "available_formats": []string{"openai", "openai-responses"}, "cases": rows, "variants": variants, "repeats": o.Repeats, "max_runs": len(rows) * len(variants) * o.Repeats, "max_model_calls": len(rows) * len(variants) * o.Repeats * o.Turns, "per_run_max_model_calls": o.Turns, "per_run_seconds": o.Timeout.Seconds(), "uses_network": false, "note": "dry-run only; no credentials required, no model call"})
+		return json.NewEncoder(out).Encode(map[string]any{"suite": "personal-3.0-flash1214-local-v1", "format": o.Format, "available_formats": []string{"openai", "openai-responses"}, "cases": rows, "variants": variants, "repeats": o.Repeats, "max_runs": len(rows) * len(variants) * o.Repeats, "max_model_calls": len(rows) * len(variants) * o.Repeats * o.Turns, "per_run_max_model_calls": o.Turns, "per_run_seconds": o.Timeout.Seconds(), "uses_network": false, "note": "dry-run only; no credentials required, no model call", "target_model": requestedModel, "target_model_name": "DeepSeek-V4.1-Flash-1214"})
 	}
 	key := strings.TrimSpace(config.Env("EVAL_API_KEY"))
 	base := strings.TrimSpace(config.Env("EVAL_BASE_URL"))
-	model := strings.TrimSpace(config.Env("EVAL_MODEL"))
+	model := requestedModel
 	effort := strings.TrimSpace(config.Env("EVAL_EFFORT"))
 	if key == "" || base == "" {
 		return errors.New("set prtseek_EVAL_BASE_URL and prtseek_EVAL_API_KEY in the process environment")
@@ -170,7 +174,7 @@ func execute(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	r := report{Suite: "personal-1.2-local-v1", Format: o.Format, CreatedAt: time.Now().UTC().Format(time.RFC3339), RequestedModel: model, Effort: effort, EndpointOrigin: u.Scheme + "://" + u.Host, Options: o, Notes: []string{
+	r := report{Suite: "personal-3.0-flash1214-local-v1", Format: o.Format, CreatedAt: time.Now().UTC().Format(time.RFC3339), RequestedModel: model, Effort: effort, EndpointOrigin: u.Scheme + "://" + u.Host, Options: o, Notes: []string{
 		"Local deterministic fixtures measure evidence handling, tool recovery, and answer validation; they do not establish security benchmark scores.",
 		"Baseline and optimized share the selected provider format and current provider adapter. Only AttachResearchRuntime is ablated; this does not reproduce the historical 1.0 binary.",
 		"Response model labels are server metadata and may be aliases; immutable model revision is not proven.",
@@ -181,6 +185,7 @@ func execute(args []string, out io.Writer) error {
 		"Several fixtures closely resemble the optimized variant's curated demonstrations (fixed path mapping, public summaries, changed historical readiness). This is a regression probe, not held-out evidence of general cybersecurity improvement.",
 		"resume-changed checks a supplied historical file against current synthetic status within one session. It is not a two-session A/B evaluation of persistent research memory or compaction recovery.",
 		"The optimized variant uses production task routing. research_runtime_active records whether research tools actually attached; an unrecognized short task may take the same runtime path as baseline.",
+		"The default API model ID is deepseek-flash (DeepSeek V4.1 Flash-1214). This local suite remains a synthetic regression probe and does not establish the vendor benchmark result or general cybersecurity performance.",
 	}}
 	cfg := agent.ConfigFrom(o.Format, model, base, key, "")
 	cfg.ReasoningEffort = effort
