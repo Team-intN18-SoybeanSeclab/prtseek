@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 
-import { Pencil, Pin, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Download, LoaderCircle, Pencil, Pin, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -29,6 +29,19 @@ export function ConversationList({
 }) {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState<number>();
+  const [exporting, setExporting] = useState<number>();
+  async function downloadLog(id: number) {
+    setExporting(id);
+    try {
+      await api.exportConversation(id);
+      toast.success("会话日志已生成，分享前请检查敏感信息");
+    } catch (e) {
+      toast.error(`导出会话日志失败：${(e as Error).message}`);
+    } finally {
+      setExporting(undefined);
+    }
+  }
+
   async function change(item: Conversation, kind: "rename" | "pin" | "delete") {
     let title: string | null = null;
     if (kind === "rename") {
@@ -134,7 +147,17 @@ export function ConversationList({
               <Button
                 variant="ghost"
                 size="icon-xs"
-                disabled={busy !== undefined}
+                disabled={busy === item.id || exporting !== undefined}
+                aria-label={`导出会话日志：${item.title || "未命名会话"}`}
+                title="导出会话日志（JSONL）"
+                onClick={() => void downloadLog(item.id)}
+              >
+                {exporting === item.id ? <LoaderCircle className="animate-spin" /> : <Download />}
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                disabled={busy !== undefined || exporting === item.id}
                 aria-label={`删除：${item.title}`}
                 onClick={() => void change(item, "delete")}
               >

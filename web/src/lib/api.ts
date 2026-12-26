@@ -123,8 +123,7 @@ function getToken(): string | null {
   return auth.getToken();
 }
 
-export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+async function apiResponse(path: string, init?: RequestInit): Promise<Response> {
   const token = getToken();
   const r = await fetch(`/api${path}`, {
     ...init,
@@ -154,6 +153,12 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(message);
   }
+  return r;
+}
+
+export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  const r = await apiResponse(path, init);
   if (r.status === 204) return undefined as T;
   return r.json();
 }
@@ -1159,6 +1164,24 @@ export const api = {
   updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
     patch<Conversation>(`/conversations/${id}`, input),
   renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
+  exportConversation: async (id: number) => {
+    if (MOCK) throw new Error("演示模式不支持导出会话日志");
+    const response = await apiResponse(`/conversations/${id}/export`);
+    if (!response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
+      throw new Error("会话日志格式异常，请检查服务版本");
+    }
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `prtseek-session-${id}.jsonl`;
+    document.body.appendChild(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  },
   pinConversation: (id: number, pinned: boolean) => patch<Conversation>(`/conversations/${id}`, { pinned }),
   updateConversationProfile: (id: number, llm_profile_id: number | null, reasoning_effort = "") =>
     patch<{ ok: boolean }>(`/conversations/${id}/profile`, { llm_profile_id, reasoning_effort }),
