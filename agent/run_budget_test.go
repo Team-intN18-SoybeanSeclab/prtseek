@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,5 +67,24 @@ func TestCTFSharedModelBudgetCapsConcurrentRequests(t *testing.T) {
 	wg.Wait()
 	if budget.Calls() != 3 || base.calls.Load() != 3 {
 		t.Fatalf("budget=%d provider=%d", budget.Calls(), base.calls.Load())
+	}
+}
+
+func TestCTFModelBudgetReportsExhaustion(t *testing.T) {
+	budget := &RunBudget{Limit: 1}
+	if budget.Exhausted() {
+		t.Fatal("fresh budget reported exhausted")
+	}
+	ctx := WithRunBudget(t.Context(), budget)
+	if _, _, _, err := budgetProvider(ctx, &budgetTestProvider{}).Complete(ctx, llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if !budget.Exhausted() {
+		t.Fatal("used budget was not exhausted")
+	}
+	err := budget.reserve()
+	var incomplete *ResearchIncompleteError
+	if !errors.As(err, &incomplete) || incomplete.Status != "budget_exhausted" || !strings.Contains(err.Error(), "发送一条新消息") {
+		t.Fatalf("unexpected exhaustion error: %v", err)
 	}
 }

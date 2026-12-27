@@ -255,11 +255,14 @@ func TestCTFAsyncReturnsEarlyAndWaitCollectsFirstResult(t *testing.T) {
 	}
 	run.mu.Lock()
 	slowJob := run.jobs[started.Jobs[1].ID]
-	slowJob.stop(agent.AbortChatStoppedByUser)
+	slowJob.stop(agent.AbortChatStoppedByParent)
 	run.mu.Unlock()
 	result, err = s.waitCTFAgents(ctx, c.ID, []int64{slowJob.id}, 5*time.Second)
 	if err != nil || !strings.Contains(result.Flatten(), `"cancelled"`) {
 		t.Fatal("child did not cancel", err, result.Flatten())
+	}
+	if strings.Contains(result.Flatten(), "用户点击了停止") || !strings.Contains(result.Flatten(), "上级 Agent") {
+		t.Fatalf("parent cancellation was misreported as a user stop: %s", result.Flatten())
 	}
 	if run.completionCheck(c.ID) != "" {
 		t.Fatal("collected children still block completion")
@@ -472,6 +475,26 @@ func TestCTFDispatchLimitsApplyAcrossNestedRoles(t *testing.T) {
 	}
 	if len(run.jobs) != 0 {
 		t.Fatal("limit created jobs")
+	}
+}
+
+func TestCTFDispatchRefusesWhenSharedBudgetIsExhausted(t *testing.T) {
+	s, c := ctfRegressionServer(t)
+	useCTFFixtureModel(t, s, c, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("exhausted budget reached model")
+		fixtureReply(w, "unexpected")
+	})
+	ctx, run := s.beginCTFWorkflow(t.Context(), c)
+	defer s.closeCTFWorkflow(run)
+	run.budget.Limit = 0
+	if _, err := s.startCTFChild(ctx, c, "solver", "budget exhausted task"); err == nil || !strings.Contains(err.Error(), "预算") {
+		t.Fatalf("exhausted budget started a child: %v", err)
+	}
+	run.mu.Lock()
+	jobs := len(run.jobs)
+	run.mu.Unlock()
+	if jobs != 0 {
+		t.Fatalf("exhausted budget created %d jobs", jobs)
 	}
 }
 

@@ -20,11 +20,16 @@ type RunBudget struct {
 }
 
 func (b *RunBudget) Calls() int64 { return b.calls.Load() }
+
+// Exhausted reports whether every logical model request in the shared budget
+// has already been reserved. Callers can use it to avoid starting work that
+// cannot make even one model request, such as an empty subagent.
+func (b *RunBudget) Exhausted() bool { return b.calls.Load() >= b.Limit }
 func (b *RunBudget) reserve() error {
 	for {
 		used := b.calls.Load()
 		if used >= b.Limit {
-			return &ResearchIncompleteError{Status: "budget_exhausted", Detail: fmt.Sprintf("本轮共享模型调用预算已用完（%d 次），请检查现有结果后继续", b.Limit)}
+			return &ResearchIncompleteError{Status: "budget_exhausted", Detail: fmt.Sprintf("本轮共享模型调用预算已用完（%d 次）；现有结果与产物已保留，发送一条新消息即可开始新一轮继续", b.Limit)}
 		}
 		if b.calls.CompareAndSwap(used, used+1) {
 			if b.OnCall != nil {

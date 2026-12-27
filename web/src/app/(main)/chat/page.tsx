@@ -440,11 +440,13 @@ function ChatView({
   profiles,
   initial,
   onConvUpdated,
+  onRunningChange,
 }: {
   conv: Conversation;
   profiles: LLMProfile[];
   initial?: PendingChat;
   onConvUpdated: () => void;
+  onRunningChange: (id: number, running: boolean) => void;
 }) {
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [delegations, setDelegations] = React.useState<Delegation[]>([]);
@@ -459,9 +461,19 @@ function ChatView({
   const [error, setError] = React.useState("");
   const cursor = React.useRef(0);
   const mutationEpoch = React.useRef(0);
+  const reportedRunning = React.useRef<boolean | null>(null);
+  const reportedChildren = React.useRef(new Map<number, boolean>());
   const end = React.useRef<HTMLDivElement>(null);
   const follow = React.useRef(true);
   const fetchDetail = React.useCallback((seq: number) => api.conversationMsgDetail(conv.id, seq), [conv.id]);
+  const reportRunning = React.useCallback(
+    (value: boolean) => {
+      if (reportedRunning.current === value) return;
+      reportedRunning.current = value;
+      onRunningChange(conv.id, value);
+    },
+    [conv.id, onRunningChange],
+  );
 
   React.useEffect(() => {
     let live = true;
@@ -477,9 +489,19 @@ function ChatView({
           loaded ? api.conversationMessages(conv.id, cursor.current) : api.conversationHistory(conv.id, 0, 200),
         ]);
         if (!live || epoch !== mutationEpoch.current) return;
-        if (live && jobs) setDelegations(jobs.items);
+        if (live && jobs) {
+          setDelegations(jobs.items);
+          for (const job of jobs.items) {
+            const childRunning = job.running || job.state === "running";
+            if (reportedChildren.current.get(job.id) !== childRunning) {
+              reportedChildren.current.set(job.id, childRunning);
+              onRunningChange(job.id, childRunning);
+            }
+          }
+        }
         if (status) setOverview(status);
         active = result.running;
+        reportRunning(result.running);
         if (!loaded) {
           if (!live) return;
           setMessages(result.items);
@@ -505,7 +527,7 @@ function ChatView({
       live = false;
       clearTimeout(timer);
     };
-  }, [conv.id]);
+  }, [conv.id, onRunningChange, reportRunning]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: message changes are the scroll trigger.
   React.useEffect(() => {
@@ -540,6 +562,7 @@ function ChatView({
       setInput("");
       setFiles([]);
       setRunning(true);
+      reportRunning(true);
       uploads.current = [];
       follow.current = true;
     } catch (e) {
@@ -654,6 +677,21 @@ export default function ChatPage() {
   const activeId = React.useRef<number | null>(null);
   const request = React.useRef(0);
 
+  const reportConversationRunning = React.useCallback((id: number, running: boolean) => {
+    setConversations((items) => {
+      let changed = false;
+      const next = items.map((item) => {
+        if (item.id !== id || Boolean(item.running) === running) return item;
+        changed = true;
+        return { ...item, running };
+      });
+      return changed ? next : items;
+    });
+    setSelected((current) =>
+      current && current.id === id && Boolean(current.running) !== running ? { ...current, running } : current,
+    );
+  }, []);
+
   const reload = React.useCallback(async () => {
     const version = ++request.current;
     setLoading(true);
@@ -745,6 +783,7 @@ export default function ChatPage() {
               profiles={profiles}
               initial={pending}
               onConvUpdated={() => void reload()}
+              onRunningChange={reportConversationRunning}
             />
           ) : loading ? (
             <p role="status" className="p-6">

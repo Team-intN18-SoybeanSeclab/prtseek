@@ -31,7 +31,7 @@ func TestReserveConversationTurnInterruptsAndWaits(t *testing.T) {
 	default:
 		t.Fatal("new turn started before previous turn exited")
 	}
-	if context.Cause(previous) != agent.AbortChatStoppedByUser {
+	if context.Cause(previous) != agent.AbortChatInterruptedByMessage {
 		t.Fatalf("previous turn cause: %v", context.Cause(previous))
 	}
 	if !s.chatBusy["conv-1"] {

@@ -39,7 +39,7 @@ type ctfDepthKey struct{}
 type ctfWorkflowRun struct {
 	mu            sync.Mutex
 	ctx           context.Context
-	cancel        context.CancelFunc
+	cancel        context.CancelCauseFunc
 	rootID        int64
 	budget        *agent.RunBudget
 	jobs          map[int64]*ctfJob
@@ -82,7 +82,7 @@ func (s *Server) beginCTFWorkflow(ctx context.Context, c *db.Conversation) (cont
 	if existing, ok := ctx.Value(ctfWorkflowKey{}).(*ctfWorkflowRun); ok {
 		return ctx, existing
 	}
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancelCause(ctx)
 	w := &ctfWorkflowRun{ctx: runCtx, cancel: cancel, rootID: c.ID, budget: &agent.RunBudget{Limit: int64(ctfModelCallLimit())}, jobs: map[int64]*ctfJob{}, changed: make(chan struct{})}
 	w.budget.OnCall = func(count int64) {
 		_, _ = s.m.pg.Exec(`UPDATE conversation_executions SET model_calls=MAX(model_calls,$2) WHERE conversation_id=$1`, c.ID, count)
@@ -107,7 +107,7 @@ func (s *Server) closeCTFWorkflow(w *ctfWorkflowRun) {
 		return
 	}
 	w.closed = true
-	w.cancel()
+	w.cancel(agent.AbortChatWorkflowClosed)
 	w.mu.Unlock()
 	w.all.Wait() // a new user turn cannot race an old child's transcript writer
 	_, _ = s.m.pg.Exec(`UPDATE conversation_executions SET model_calls=$2 WHERE conversation_id=$1`, w.rootID, w.budget.Calls())
@@ -197,7 +197,7 @@ func (s *Server) conversationTools(parent *db.Conversation) func(context.Context
 						w.mu.Unlock()
 						return actool.Errorf("not a child of this conversation"), nil
 					}
-					job.stop(agent.AbortChatStoppedByUser)
+					job.stop(agent.AbortChatStoppedByParent)
 					w.mu.Unlock()
 					return jsonResult(map[string]any{"conversation_id": req.ID, "status": "stopping"})
 				}),
@@ -308,6 +308,10 @@ func (s *Server) startCTFChild(ctx context.Context, parent *db.Conversation, key
 	if w.active >= ctfMaxActive || w.total >= ctfMaxJobs {
 		w.mu.Unlock()
 		return nil, fmt.Errorf("本轮派发达到上限：同时 %d，总计 %d；先等待已有任务", ctfMaxActive, ctfMaxJobs)
+	}
+	if w.budget != nil && w.budget.Exhausted() {
+		w.mu.Unlock()
+		return nil, fmt.Errorf("本轮共享模型调用预算已用完（%d 次），无法再派发子任务；已完成的结果和证据已保留，发送新消息后继续", w.budget.Limit)
 	}
 	w.active++
 	w.total++

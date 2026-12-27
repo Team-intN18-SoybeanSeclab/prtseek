@@ -56,6 +56,12 @@ var (
 	// Main Agent and standalone conversation contexts.
 	AbortChatStoppedByUser = cause("chat_stopped_by_user", "用户停止了本轮对话",
 		"用户点击了停止，主动中止本轮主 Agent 或会话 Agent 运行。已经产生的活动记录会保留，可以继续发送下一条消息")
+	AbortChatInterruptedByMessage = cause("chat_interrupted_by_message", "用户发送新消息，打断了上一轮",
+		"用户在当前轮仍运行时发送了新消息，服务端为开始新的一轮主动取消了上一轮。上一轮已经产生的活动记录会保留；新一轮按用户的新消息继续。这是用户主动打断，用于开始新一轮")
+	AbortChatStoppedByParent = cause("chat_stopped_by_parent", "上级 Agent 停止了这条子任务",
+		"上级 Agent 通过 cancel_agent 主动停止了这条子任务，以释放并发名额或调整研究方向。子任务已经产生的活动记录和产物会保留；这表示上级 Agent 的调度决定")
+	AbortChatWorkflowClosed = cause("chat_workflow_closed", "本轮研究已结束，未完成子任务被取消",
+		"主会话本轮研究已经结束，服务端在关闭工作流时取消了仍在运行的子任务。已有活动记录和产物会保留；可在后续轮次重新派发或继续研究")
 	AbortChatPausedWithTask = cause("chat_paused_with_task", "任务暂停并中止了主 Agent 对话",
 		"用户暂停任务时，正在运行的主 Agent 对话也被同步取消。已经产生的活动记录会保留；恢复任务后不会自动重放本轮消息")
 	AbortChatTurnFinished = cause("chat_turn_finished", "本轮对话已正常结束并释放 context",

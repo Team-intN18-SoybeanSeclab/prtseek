@@ -597,7 +597,7 @@ func (s *Server) reserveConversationTurn(ctx context.Context, busyKey string, in
 			return errors.New("该会话正在处理上一条消息，请稍候")
 		}
 		if stop != nil {
-			stop(agent.AbortChatStoppedByUser)
+			stop(agent.AbortChatInterruptedByMessage)
 		}
 		select {
 		case <-ctx.Done():

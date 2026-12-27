@@ -282,6 +282,53 @@ func TestCTFResearchManualCancelNeverContinues(t *testing.T) {
 	if err == nil || run.snapshot().Status != "cancelled" || calls != 1 {
 		t.Fatalf("calls=%d state=%+v err=%v", calls, run.snapshot(), err)
 	}
+	if strings.Contains(err.Error(), "context canceled") || !strings.Contains(err.Error(), "运行已取消") {
+		t.Fatalf("plain cancellation leaked raw context error: %v", err)
+	}
+}
+
+func TestCTFResearchCancellationUsesAbortCause(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	p := &researchRuntimeProvider{}
+	opts, run := ctfTestOptions(t, p, 0)
+	p.complete = func(llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		cancel(AbortChatStoppedByUser)
+		return ctfTextReply("partial")
+	}
+	s := agentcore.NewSession(opts)
+	defer s.Close()
+	var emitted []db.Activity
+	_, err := captureCTFResearch(ctx, s, run, "test", "solver", func(activity db.Activity) {
+		emitted = append(emitted, activity)
+	})
+	var incomplete *ResearchIncompleteError
+	if !errors.As(err, &incomplete) || incomplete.Status != "cancelled" || run.snapshot().Status != "cancelled" {
+		t.Fatalf("state=%+v err=%v", run.snapshot(), err)
+	}
+	if strings.Contains(err.Error(), "context canceled") || !strings.Contains(err.Error(), "用户停止了本轮对话") {
+		t.Fatalf("cancellation cause lost: %v", err)
+	}
+	if len(emitted) == 0 {
+		t.Fatal("cancellation result was not emitted")
+	}
+	last := emitted[len(emitted)-1]
+	if last.Kind != "result" || !last.IsError || strings.Contains(last.Detail, "context canceled") || !strings.Contains(last.Detail, "已取消") {
+		t.Fatalf("unexpected cancellation result: %+v", last)
+	}
+}
+
+func TestCTFResearchIncompleteErrorUsesLocalizedStatus(t *testing.T) {
+	for status, label := range map[string]string{
+		"budget_exhausted": "预算用尽",
+		"cancelled":        "已取消",
+		"stalled":          "进展停滞",
+		"blocked":          "等待外部条件",
+	} {
+		message := (&ResearchIncompleteError{Status: status, Detail: "detail"}).Error()
+		if !strings.Contains(message, "（"+label+"）") || strings.Contains(message, "（"+status+"）") {
+			t.Fatalf("status=%s rendered as %q", status, message)
+		}
+	}
 }
 
 func TestCTFResearchProductionChatAndResume(t *testing.T) {

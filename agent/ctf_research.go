@@ -29,7 +29,36 @@ const ctfResearchPrompt = `持续研究协议：模型的一次文字结尾只�
 type ResearchIncompleteError struct{ Status, Detail string }
 
 func (e *ResearchIncompleteError) Error() string {
-	return "研究未完成（" + e.Status + "）：" + e.Detail
+	return "研究未完成（" + researchStatusLabel(e.Status) + "）：" + e.Detail
+}
+
+func researchStatusLabel(status string) string {
+	switch status {
+	case "budget_exhausted":
+		return "预算用尽"
+	case "cancelled":
+		return "已取消"
+	case "stalled":
+		return "进展停滞"
+	case "blocked":
+		return "等待外部条件"
+	case "failed":
+		return "执行失败"
+	case "interrupted":
+		return "响应流中断"
+	default:
+		return status
+	}
+}
+
+// cancellationDetail keeps the host-recorded abort cause instead of exposing
+// only the low-level context error string.
+func cancellationDetail(ctx context.Context, fallback string) string {
+	code, short, _, ok := AbortReason(ctx)
+	if ok && code != "canceled_no_cause" && code != "deadline_exceeded" && short != "" {
+		return short
+	}
+	return fallback
 }
 
 type CTFResearchState struct {
@@ -411,7 +440,8 @@ func captureCTFResearch(ctx context.Context, session *agentcore.Session, run *ct
 			status := "failed"
 			detail := err.Error()
 			var incomplete *ResearchIncompleteError
-			if errors.As(err, &incomplete) {
+			knownIncomplete := errors.As(err, &incomplete)
+			if knownIncomplete {
 				status = incomplete.Status
 				detail = incomplete.Detail
 			}
@@ -420,6 +450,9 @@ func captureCTFResearch(ctx context.Context, session *agentcore.Session, run *ct
 			}
 			if errors.Is(ctx.Err(), context.Canceled) {
 				status = "cancelled"
+				if !knownIncomplete {
+					detail = cancellationDetail(ctx, "运行已取消")
+				}
 			}
 			if errors.Is(err, ErrIncompleteRun) {
 				status = "interrupted"
